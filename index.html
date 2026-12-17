@@ -12,7 +12,8 @@
   main { max-width: 960px; margin: 0 auto; }
   h1 { font-size: 17px; font-weight: 600; margin: 0 0 16px; color: #9a9aa2; }
 
-  form { display: flex; gap: 8px; margin-bottom: 16px; }
+  form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 16px; }
+  input[type=url] { min-width: 220px; }
   input[type=url] {
     flex: 1; padding: 10px 12px; border-radius: 8px;
     border: 1px solid #2a2a32; background: #16161b; color: inherit; font: inherit;
@@ -64,6 +65,23 @@
   #msg.err { color: #ff6b6b; white-space: normal; }
   a.dl { font-size: 13px; color: #4a7dff; }
   .hide { display: none; }
+
+  /* subtitle a file (movie / audio) */
+  #filebox { margin-top: 32px; padding-top: 20px; border-top: 1px solid #22222a; }
+  #filebox h2 { font-size: 15px; font-weight: 600; margin: 0 0 12px; color: #9a9aa2; }
+  #filebox .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  #file { flex: 1; min-width: 220px; font: inherit; font-size: 13px; color: #9a9aa2; }
+  #lang {
+    padding: 9px 10px; border-radius: 8px; border: 1px solid #2a2a32;
+    background: #16161b; color: inherit; font: inherit; font-size: 13px;
+  }
+  #fstatus { display: flex; align-items: center; gap: 12px; margin-top: 12px; min-height: 32px; }
+  #fbar { flex: 1; height: 4px; border-radius: 2px; background: #22222a; overflow: hidden; }
+  #ffill { height: 100%; width: 0; background: #4a7dff; transition: width .3s; }
+  #fmsg { font-size: 13px; color: #9a9aa2; }
+  #fmsg.err { color: #ff6b6b; }
+  .hint { font-size: 12px; color: #6a6a72; margin: 8px 0 0; line-height: 1.6; }
+  .hint code { background: #16161b; padding: 1px 5px; border-radius: 4px; color: #9a9aa2; }
 </style>
 
 <main>
@@ -87,6 +105,27 @@
     <span id="msg">Paste a link to start.</span>
     <a id="dl" class="dl hide" href="#">Download .srt</a>
   </div>
+  <section id="filebox">
+    <h2>Subtitle a movie or audio file</h2>
+    <div class="row">
+      <input id="file" type="file" accept="audio/*,video/*,.mkv,.avi,.mov,.m4a,.opus,.flac">
+      <select id="lang" title="Language spoken in the file">
+        <option value="en">English (no translation)</option>
+        <option value="ko">Korean → English</option>
+      </select>
+      <button id="fgo">Make subtitles</button>
+    </div>
+    <div id="fstatus">
+      <div id="fbar"><div id="ffill"></div></div>
+      <span id="fmsg">Pick a file. Any video or audio format works.</span>
+      <a id="fdl" class="dl hide" href="#">Download .srt</a>
+    </div>
+    <p class="hint">
+      A whole movie file can be several GB, which is slow to upload. Uploading only its audio is
+      much faster and gives the same subtitles: <code>ffmpeg -i movie.mkv -vn -ac 1 -ar 16000 -b:a 32k audio.mp3</code>
+      (a 2.5-hour movie becomes about 36 MB).
+    </p>
+  </section>
 </main>
 
 <script src="https://www.youtube.com/iframe_api"></script>
@@ -209,5 +248,74 @@ $('#f').onsubmit = async e => {
   jobId = (await r.json()).id;
   $('#dl').href = `/jobs/${jobId}/srt`;
   poll();
+};
+
+// ---- subtitle a file: XHR, not fetch, for upload progress on big files ----
+const FSTAGES = { extract: 'Extracting the audio', transcribe_file: 'Transcribing', translate: 'Translating' };
+
+function setF(text, isErr) {
+  $('#fmsg').textContent = text;
+  $('#fmsg').classList.toggle('err', !!isErr);
+}
+
+function uploadFile(file, lang, retried) {
+  const form = new FormData();
+  form.append('file', file);
+  form.append('language', lang);
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/jobs/upload');
+  // hosted deploys are password-gated; same stored password as the URL form
+  let pw = '';
+  try { pw = localStorage.getItem('ksubs_pw') || ''; } catch (e) {}
+  if (pw) xhr.setRequestHeader('X-Ksubs-Password', pw);
+  xhr.upload.onprogress = e => {
+    if (!e.lengthComputable) return;
+    const p = Math.floor(e.loaded / e.total * 100);
+    $('#ffill').style.width = p + '%';
+    setF(`Uploading… ${p}% of ${(e.total / 1e6).toFixed(0)} MB`);
+  };
+  xhr.onload = () => {
+    if (xhr.status === 401 && !retried) {
+      const entered = prompt('Password:') || '';
+      try { localStorage.setItem('ksubs_pw', entered); } catch (e) {}
+      return uploadFile(file, lang, true);
+    }
+    if (xhr.status !== 200) {
+      $('#fgo').disabled = false;
+      return setF(`Upload failed (${xhr.status}): ${xhr.responseText.slice(0, 200)}`, true);
+    }
+    const id = JSON.parse(xhr.responseText).id;
+    $('#fdl').href = `/jobs/${id}/srt`;
+    $('#ffill').style.width = '0%';
+    pollFile(id);
+  };
+  xhr.onerror = () => { $('#fgo').disabled = false; setF('Upload failed - connection lost.', true); };
+  xhr.send(form);
+}
+
+async function pollFile(id) {
+  let j;
+  try { j = await (await fetch(`/jobs/${id}`)).json(); }
+  catch (e) { return setTimeout(() => pollFile(id), 3000); }  // free host waking up
+  const n = (j.cues || []).length;
+  if (n) $('#fdl').classList.remove('hide');
+  if (j.stage === 'error') { $('#fgo').disabled = false; return setF(j.error, true); }
+  if (j.stage === 'done') {
+    $('#ffill').style.width = '100%';
+    $('#fgo').disabled = false;
+    const miss = j.untranslated ? ` · ${j.untranslated} untranslated` : '';
+    return setF(`Done: ${n} subtitles from ${j.source}${miss}`);
+  }
+  $('#ffill').style.width = (j.percent || 0) + '%';
+  setF((j.message || FSTAGES[j.stage] || 'Working') + '…' + (n ? ` · ${n} subtitles so far` : ''));
+  setTimeout(() => pollFile(id), 2000);
+}
+
+$('#fgo').onclick = () => {
+  const file = $('#file').files[0];
+  if (!file) return setF('Pick a file first.', true);
+  $('#fgo').disabled = true;
+  $('#fdl').classList.add('hide');
+  uploadFile(file, $('#lang').value, false);
 };
 </script>

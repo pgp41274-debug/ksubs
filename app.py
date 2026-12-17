@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["fastapi", "uvicorn", "faster-whisper", "yt-dlp[default]>=2026.11.23", "imageio-ffmpeg", "deno"]
+# dependencies = ["fastapi", "python-multipart", "uvicorn", "faster-whisper", "yt-dlp[default]>=2026.11.23", "imageio-ffmpeg", "deno"]
 # ///
 """Korean YouTube -> bilingual subtitles, watched in place. All local, no paid API."""
 from __future__ import annotations
@@ -21,7 +21,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, PlainTextResponse
 
 # Windows consoles default to cp1252, which raises on Korean titles and cue text
@@ -538,13 +538,13 @@ def _multipart(fields: dict, filename: str, data: bytes):
     return b, b"".join(out)
 
 
-def transcribe_groq(path: Path, log=print) -> list[dict]:
+def transcribe_groq(path: Path, log=print, language: str = "ko") -> list[dict]:
     """Same Whisper weights as a local run, but ~220x realtime on Groq's LPUs."""
     size_mb = path.stat().st_size / 1e6
     if size_mb > GROQ_MAX_MB:
         raise RuntimeError(f"audio is {size_mb:.0f} MB, over Groq's {GROQ_MAX_MB} MB limit")
     boundary, body = _multipart(
-        {"model": GROQ_MODEL, "language": "ko",
+        {"model": GROQ_MODEL, "language": language,
          "response_format": "verbose_json", "temperature": "0"},
         path.name, path.read_bytes(),
     )
@@ -558,6 +558,130 @@ def transcribe_groq(path: Path, log=print) -> list[dict]:
             cues.append({"start": s["start"], "end": s["end"], "ko": t, "en": ""})
     log(f"  Groq returned {len(cues)} segments from {size_mb:.1f} MB")
     return cues
+
+
+# ---------------------------------------------------------------- uploaded files
+
+# A movie is far past Groq's 25 MB per request, so it is converted to speech-
+# grade audio (16 kHz mono 32 kbps mp3: ~14 MB/hour) and sent in pieces. Each
+# piece overlaps its neighbours by FILE_OVERLAP seconds so no word is cut in
+# half; a cue is kept only from the piece where it starts inside its own slot.
+FILE_CHUNK = 600  # seconds per Groq request (~2.4 MB)
+FILE_OVERLAP = 3.0
+FILE_LANGUAGES = {"en": "English", "ko": "Korean"}
+
+
+def plan_chunks(duration: float, chunk: float = FILE_CHUNK,
+                overlap: float = FILE_OVERLAP) -> list[dict]:
+    """Slots tile [0, duration) exactly; each cut reaches `overlap` past both
+    ends of its slot (clamped to the file)."""
+    out, t = [], 0.0
+    while t < duration:
+        slot_end = min(t + chunk, duration)
+        cut_start = max(0.0, t - overlap)
+        out.append({"keep_start": t, "keep_end": slot_end, "cut_start": cut_start,
+                    "cut_len": min(slot_end + overlap, duration) - cut_start})
+        t = slot_end
+    return out
+
+
+def place_chunk(segs: list[dict], plan: dict, last: bool) -> list[dict]:
+    """Shift a piece's segments onto the movie's clock and keep those that
+    start inside the piece's slot (the overlap belongs to the neighbour)."""
+    out = []
+    for s in segs:
+        start, end = s["start"] + plan["cut_start"], s["end"] + plan["cut_start"]
+        if plan["keep_start"] <= start and (start < plan["keep_end"] or last):
+            out.append(dict(s, start=start, end=end))
+    return out
+
+
+def media_duration(path: Path) -> float:
+    """Seconds, read from ffmpeg's own banner - no ffprobe in imageio-ffmpeg."""
+    import imageio_ffmpeg
+
+    p = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-i", str(path)],
+                       capture_output=True, text=True, errors="replace")
+    m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", p.stderr)
+    if not m:
+        raise RuntimeError("couldn't read this file's length - is it an audio or video file?")
+    h, mi, se = m.groups()
+    return int(h) * 3600 + int(mi) * 60 + float(se)
+
+
+def _ffmpeg(*args: str):
+    import imageio_ffmpeg
+
+    p = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
+                        "-y", *args], capture_output=True, text=True, errors="replace")
+    if p.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed: {p.stderr.strip()[-300:]}")
+
+
+def transcribe_file(src: Path, language: str, job: dict, workdir: Path,
+                    transcribe=None, log=print, wait: float = 60) -> list[dict]:
+    """Any audio/video file -> cues on its own clock, piece by piece."""
+    transcribe = transcribe or transcribe_groq
+    job.update(stage="extract", percent=0, message="Extracting the audio")
+    audio = workdir / "speech.mp3"
+    # -vn drops the video, -sn/-dn subtitles and data tracks; whisper wants
+    # 16 kHz mono anyway, and 32 kbps keeps a 2.5 h movie around 36 MB
+    _ffmpeg("-i", str(src), "-vn", "-sn", "-dn", "-ac", "1", "-ar", "16000",
+            "-b:a", "32k", str(audio))
+    src.unlink(missing_ok=True)  # a movie can be GBs; the free host's disk is small
+    duration = media_duration(audio)
+    plans = plan_chunks(duration)
+    log(f"  {duration / 60:.1f} min of audio -> {len(plans)} piece(s)")
+    cues: list[dict] = []
+    for k, plan in enumerate(plans):
+        job.update(stage="transcribe_file", percent=int(k / len(plans) * 100),
+                   message=f"Transcribing part {k + 1} of {len(plans)}")
+        piece = workdir / f"part{k:03d}.mp3"
+        _ffmpeg("-ss", f"{plan['cut_start']:.3f}", "-t", f"{plan['cut_len']:.3f}",
+                "-i", str(audio), "-c", "copy", str(piece))
+        for attempt in range(5):
+            try:
+                segs = transcribe(piece, log=log, language=language)
+                break
+            except RuntimeError as e:
+                # every key rate-limited (audio-seconds per hour on the free
+                # tier): the window frees up within minutes, so wait it out
+                if "429" not in str(e) or attempt == 4:
+                    raise
+                log(f"  part {k + 1}: rate-limited, waiting {wait * (attempt + 1):.0f}s")
+                time.sleep(wait * (attempt + 1))
+        piece.unlink(missing_ok=True)
+        cues.extend(place_chunk(segs, plan, last=k == len(plans) - 1))
+        job["cues"] = cues
+    return cues
+
+
+def run_file_job(job_id: str, src: Path, language: str, workdir: Path):
+    job = JOBS[job_id]
+
+    def log(msg):
+        print(f"[{job_id[:6]}] {msg}", flush=True)
+
+    try:
+        log(f"file: {job['title']} ({FILE_LANGUAGES[language]})")
+        if not GROQ_KEYS:
+            raise RuntimeError("file transcription needs GROQ_API_KEY")
+        cues = collapse_repeats(transcribe_file(src, language, job, workdir, log=log))
+        job.update(cues=cues, source=f"Groq {GROQ_MODEL}")
+        if not cues:
+            raise RuntimeError("no speech found in this file")
+        log(f"{len(cues)} cues")
+        missing = 0
+        if language != "en":  # English needs no translation: the srt shows it as heard
+            job.update(stage="translate", percent=0, message="Translating")
+            missing = translate(cues, job, log=log)
+        job.update(stage="done", percent=100, untranslated=missing, message="")
+        log(f"done ({missing} cues left untranslated)")
+    except Exception as e:
+        job.update(stage="error", error=friendly_error(e))
+        log(f"FAILED: {e}")
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- audio + whisper
@@ -853,6 +977,29 @@ def create_job(body: dict, _=Depends(require_password)):
         args=(job_id, body["url"], bool(body.get("cookies")), bool(body.get("whisper"))),
         daemon=True,
     ).start()
+    return {"id": job_id}
+
+
+@app.post("/jobs/upload")
+def create_file_job(file: UploadFile = File(...), language: str = Form("en"),
+                    _=Depends(require_password)):
+    """A movie or audio file -> subtitles. Under /jobs so the hosted password
+    gate covers it. Sync def: FastAPI runs it in a worker thread, so streaming
+    a big upload to disk doesn't block other requests."""
+    if language not in FILE_LANGUAGES:
+        raise HTTPException(400, f"language must be one of {sorted(FILE_LANGUAGES)}")
+    job_id = uuid.uuid4().hex
+    workdir = Path(tempfile.mkdtemp(prefix="ksubs-file-"))
+    src = workdir / ("input" + Path(file.filename or "").suffix.lower()[:8])
+    with src.open("wb") as f:
+        shutil.copyfileobj(file.file, f, 1 << 20)
+    JOBS[job_id] = {
+        "stage": "extract", "percent": 0, "message": "Starting", "cues": [],
+        "title": Path(file.filename or "subtitles").stem, "video_id": "",
+        "source": "", "error": "", "untranslated": 0, "kind": "file",
+    }
+    threading.Thread(target=run_file_job, args=(job_id, src, language, workdir),
+                     daemon=True).start()
     return {"id": job_id}
 
 
