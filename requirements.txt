@@ -6,6 +6,8 @@
 fastapi==0.165.1
 opentelemetry-api==1.45.0
 uvicorn[standard]>=0.54.0
+# file uploads (movie -> subtitles)
+python-multipart>=0.0.20
 # [default] bundles yt-dlp-ejs, the YouTube JS-challenge solver, instead of
 # fetching it from GitHub at runtime
 yt-dlp[default]>=2026.11.23

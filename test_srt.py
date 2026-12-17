@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["fastapi"]
+# dependencies = ["fastapi", "python-multipart"]
 # ///
 """Subtitle sync integrity. Run: uv run test_srt.py
 
@@ -467,5 +467,28 @@ print("ok  proxy-aware error messages")
 alts = app.AUDIO_FORMAT_PROXIED.split("/")
 assert alts[0].startswith("bestaudio[abr<=?") and alts[-1] == "best", alts
 print("ok  proxied audio format prefers a small stream, falls back to anything")
+
+# ---- long files: pieces tile the timeline, overlaps never duplicate -------
+
+for dur in (5.0, 600.0, 601.0, 9000.0, 9123.4):
+    plans = app.plan_chunks(dur)
+    assert plans[0]["keep_start"] == 0 and plans[-1]["keep_end"] == dur, (dur, plans[-1])
+    assert all(a["keep_end"] == b["keep_start"] for a, b in zip(plans, plans[1:])), "slots must tile"
+    for p in plans:
+        assert p["cut_start"] <= max(0, p["keep_start"] - app.FILE_OVERLAP) + 1e-9
+        assert p["cut_start"] + p["cut_len"] <= dur + 1e-9
+        assert p["cut_len"] <= app.FILE_CHUNK + 2 * app.FILE_OVERLAP + 1e-9, "piece too big for Groq"
+assert len(app.plan_chunks(9000.0)) == 15, "a 2.5 h movie is 15 ten-minute pieces"
+
+# a line spoken across a boundary is heard by both pieces but kept once
+plans = app.plan_chunks(1200.0)
+seg = {"start": 599.0, "end": 601.5, "ko": "boundary line", "en": ""}
+from_a = app.place_chunk([dict(seg, start=599.0 - plans[0]["cut_start"],
+                               end=601.5 - plans[0]["cut_start"])], plans[0], last=False)
+from_b = app.place_chunk([dict(seg, start=599.0 - plans[1]["cut_start"],
+                               end=601.5 - plans[1]["cut_start"])], plans[1], last=True)
+assert [(c["start"], c["end"]) for c in from_a] == [(599.0, 601.5)], from_a
+assert from_b == [], "the overlap belongs to the piece the line starts in"
+print("ok  long files split into Groq-sized pieces, boundary lines kept once")
 
 print("\nall passed")
