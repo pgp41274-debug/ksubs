@@ -582,4 +582,64 @@ except RuntimeError as e:
     assert "try again in 9.5s" in str(e) and "retry-after=9" in str(e), str(e)[-120:]
 print("ok  groq_request keeps Groq's retry hint and Retry-After header")
 
+# ---- several Groq keys translate at the same time, one worker per key -----
+
+import threading as _th
+
+app.TRANSLATOR = "groq"
+app.GROQ_KEYS = ["KEY_A", "KEY_B"]
+busy, peak, per_key, seen_keys, lock = set(), [0], {}, [], _th.Lock()
+real_chat = app._groq_chat
+
+
+def fake_chat(prompt, key=None):
+    with lock:
+        assert key in ("KEY_A", "KEY_B"), f"each request must carry one key, got {key!r}"
+        assert key not in busy, f"{key} used by two workers at once"
+        busy.add(key)
+        seen_keys.append(key)
+        peak[0] = max(peak[0], len(busy))
+    time.sleep(0.05)  # long enough for the other worker to overlap
+    with lock:
+        busy.discard(key)
+    return "\n".join(f"{i}|||EN{i}" for i in ids_in(prompt))
+
+
+import time
+app._groq_chat = fake_chat
+cues = make_cues(app.GROQ_BATCH * 6)
+assert app.translate(cues, log=lambda *a: None) == 0
+assert all(c["en"] == f"EN{i}" for i, c in enumerate(cues)), "lines misplaced across workers"
+assert peak[0] == 2, f"both keys should translate at once, peak was {peak[0]}"
+assert set(seen_keys) == {"KEY_A", "KEY_B"}, seen_keys
+app._groq_chat = real_chat
+app.TRANSLATOR = "claude"
+print("ok  two keys translate in parallel, never sharing a key, every line in place")
+
+# a worker's request goes through its own key only - no spill onto the other
+app._key_idx = 0
+tried = []
+
+
+def a_limited(url, data, headers, timeout):
+    tried.append(headers["Authorization"].split()[-1])
+    raise http_error(429)
+
+
+try:
+    app.groq_request("u", b"", "application/json", send=a_limited, log=lambda *a: None, keys=["KEY_A"])
+except RuntimeError:
+    pass
+assert tried == ["KEY_A"], f"a pinned request must not fail over, tried {tried}"
+
+# failover log names the key it actually moves to (was "trying key 3" of 2)
+app._key_idx = 1
+logs = []
+app.groq_request("u", b"", "application/json",
+                 send=lambda u, d, h, t: (_ for _ in ()).throw(http_error(429))
+                 if h["Authorization"].endswith("KEY_B") else {"ok": 1},
+                 log=logs.append)
+assert logs == ["  key 2 gave 429, trying key 1"], logs
+print("ok  pinned key never spills over; failover log names the right key")
+
 print("\nall passed")
