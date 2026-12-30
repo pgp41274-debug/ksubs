@@ -8,6 +8,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -41,6 +42,14 @@ KSUBS_PASSWORD = os.environ.get("KSUBS_PASSWORD", "")
 DEVICE = os.environ.get("KSUBS_DEVICE", "cpu")  # set KSUBS_DEVICE=cuda to try the MX450
 BATCH = 40
 WORKERS = 4  # parallel claude calls; translation is the bottleneck once captions are free
+# Groq's free chat models meter OUTPUT tokens per minute (qwen3.8-27b: 1000).
+# Dec 30: 4 parallel 40-line batches spent the whole minute at once, quick
+# retries all failed, and 330 of 610 lines stayed Korean. So on Groq: smaller
+# batches, one at a time, a reply cap under the limit, and real waits on 429.
+GROQ_BATCH = 20       # ~500 output tokens - a 40-line batch was ~1000 and got "Request too large"
+GROQ_WORKERS = 1      # the per-minute budget is shared; parallel calls just collide
+GROQ_MAX_TOKENS = 900  # sent as max_tokens, so Groq never judges a request over the limit
+RATE_WAIT_BUDGET = 900  # seconds one batch may spend waiting out rate limits
 
 # Groq runs the same Whisper weights on LPU hardware at ~220x realtime, free tier,
 # no card: 28,800 audio-seconds/day. Key: https://console.groq.com/keys
@@ -322,37 +331,53 @@ def _http_send(url: str, data: bytes, headers: dict, timeout: int) -> dict:
 
 
 def groq_request(url: str, data: bytes, content_type: str, timeout: int = 180,
-                 send=_http_send, log=print) -> dict:
+                 send=_http_send, log=print, keys: list[str] | None = None) -> dict:
+    """keys=None: every key, starting from the one that last worked, failing
+    over on quota errors. keys=[k]: that key only (a translation worker that
+    owns it), so a rate limit is waited out there instead of spilling onto a
+    key another worker is busy with."""
     global _key_idx
-    if not GROQ_KEYS:
+    pool = keys or GROQ_KEYS
+    if not pool:
         raise RuntimeError("no GROQ_API_KEY set")
+    start = 0 if keys else _key_idx
     last = "no attempt made"
-    for attempt in range(len(GROQ_KEYS)):
-        i = (_key_idx + attempt) % len(GROQ_KEYS)
-        headers = {"Authorization": f"Bearer {GROQ_KEYS[i]}",
+    for attempt in range(len(pool)):
+        i = (start + attempt) % len(pool)
+        headers = {"Authorization": f"Bearer {pool[i]}",
                    "Content-Type": content_type,
                    "User-Agent": "ksubs/1.0"}
         try:
             out = send(url, data, headers, timeout)
-            _key_idx = i  # stick here for next time
+            if not keys:
+                _key_idx = i  # stick here for next time
             return out
         except urllib.error.HTTPError as e:
-            last = f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:200]}"
+            # the "Please try again in 38.2s" hint sits ~250 chars into Groq's
+            # message - keep enough of it for the caller to wait the right time
+            last = f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:600]}"
+            retry = (e.headers or {}).get("retry-after") if hasattr(e, "headers") else None
+            if retry:
+                last += f" retry-after={retry}"
             if e.code not in GROQ_FAILOVER:
                 break
-            if attempt + 1 < len(GROQ_KEYS):
-                log(f"  key {i + 1} gave {e.code}, trying key {i + 2}")
-            elif e.code == 429:
+            if attempt + 1 < len(pool):
+                log(f"  key {i + 1} gave {e.code}, trying key {(i + 1) % len(pool) + 1}")
+            elif e.code == 429 and not keys:
                 time.sleep(8)  # every key is rate-limited: wait out the window
-    raise RuntimeError(f"Groq failed on {len(GROQ_KEYS)} key(s) - {last}")
+    raise RuntimeError(f"Groq failed on {len(pool)} key(s) - {last}")
 
 
-def _groq_chat(prompt: str) -> str:
+def _groq_chat(prompt: str, key: str | None = None) -> str:
     body = json.dumps({
         "model": GROQ_CHAT_MODEL, "temperature": 0,
         "messages": [{"role": "user", "content": prompt}],
+        # Groq counts a request against the per-minute output budget by its
+        # reply cap; uncapped, a big batch is refused outright as too large
+        "max_tokens": GROQ_MAX_TOKENS,
     }).encode()
-    data = groq_request(GROQ_CHAT_URL, body, "application/json", timeout=180)
+    data = groq_request(GROQ_CHAT_URL, body, "application/json", timeout=180,
+                        keys=[key] if key else None)
     return data["choices"][0]["message"]["content"]
 
 
@@ -371,16 +396,59 @@ def _parse(reply: str, want: set[int]) -> dict[int, str]:
     return got
 
 
-def translate_batch(batch: list[tuple[int, str]], call=None, log=print) -> dict[int, str]:
-    """Return idx -> English. A missing idx means that cue failed; caller keeps Korean."""
+RETRY_IN_RE = re.compile(r"try again in (?:(\d+)m)?(\d+(?:\.\d+)?)(ms|s)")
+RETRY_AFTER_RE = re.compile(r"retry-after=(\d+(?:\.\d+)?)")
+
+
+def rate_limit_wait(err: str) -> float | None:
+    """Seconds to wait before retrying, if err is a rate limit that clears by
+    waiting; None if it isn't one (or is a daily cap, which waiting won't fix)."""
+    if "429" not in err or "per day" in err or "Request too large" in err:
+        return None
+    m = RETRY_IN_RE.search(err)
+    if m:
+        mins, num, unit = m.groups()
+        secs = float(num) / (1000 if unit == "ms" else 1) + 60 * int(mins or 0)
+    else:
+        m = RETRY_AFTER_RE.search(err)
+        secs = float(m.group(1)) if m else 20.0  # no hint: a third of the window
+    return min(secs + 0.5, 70.0)  # never more than one per-minute window
+
+
+def translate_batch(batch: list[tuple[int, str]], call=None, log=print,
+                    sleep=None, note=None) -> dict[int, str]:
+    """Return idx -> English. A missing idx means that cue failed; caller keeps Korean.
+    A rate limit is waited out (up to RATE_WAIT_BUDGET) without using up one of
+    the 3 attempts; a batch Groq calls too large is split in half."""
     call = call or translator()
+    sleep = sleep or time.sleep
     got: dict[int, str] = {}
     remaining = list(batch)
-    for attempt in (1, 2, 3):
+    waited = 0.0
+    attempt = 1
+    while attempt <= 3:
         body = "\n".join(f"{i}|||{ko}" for i, ko in remaining)
         try:
             got.update(_parse(call(PROMPT.format(lines=body)), {i for i, _ in remaining}))
         except Exception as e:
+            err = str(e)
+            if "Request too large" in err and len(remaining) > 1:
+                half = len(remaining) // 2
+                log(f"  batch too large for the rate limit, splitting {len(remaining)} lines")
+                for part in (remaining[:half], remaining[half:]):
+                    got.update(translate_batch(part, call, log, sleep, note))
+                remaining = [(i, ko) for i, ko in remaining if i not in got]
+                break
+            wait = rate_limit_wait(err)
+            if wait is not None and waited + wait <= RATE_WAIT_BUDGET:
+                waited += wait
+                log(f"  rate-limited, waiting {wait:.0f}s")
+                if note:
+                    note(f"waiting {wait:.0f}s for Groq's rate limit")
+                sleep(wait)
+                if note:
+                    note("")
+                continue  # a rate limit isn't the model failing: same attempt again
             log(f"  attempt {attempt} errored: {e}")
         # only chase the lines still missing - a 1-line retry almost always lands,
         # where resending all 40 just rolls the dice on a different 39
@@ -389,24 +457,43 @@ def translate_batch(batch: list[tuple[int, str]], call=None, log=print) -> dict[
             break
         if attempt < 3:
             log(f"  {len(remaining)}/{len(batch)} line(s) missing, retrying just those")
+        attempt += 1
     if remaining:
         log(f"  gave up on {len(remaining)} line(s), keeping Korean")
     return got
 
 
 def translate(cues: list[dict], job: dict | None = None, call=None, log=print,
-              workers=WORKERS) -> int:
+              workers=None, sleep=None) -> int:
     """Fill c['en'] in place. Cues are never dropped, merged or reordered, so
     timestamps survive untouched no matter what the model returns."""
+    on_groq = TRANSLATOR == "groq"
+    # Groq limits are per organization: keys from different orgs are separate
+    # per-minute budgets. One worker per key, each sending only through its own
+    # key, spends all of them at once - two orgs, twice the speed.
+    key_pool = None
+    if call is None and on_groq and len(GROQ_KEYS) > 1:
+        key_pool = queue.Queue()
+        for k in GROQ_KEYS:
+            key_pool.put(k)
     call = call or translator()
-    batches = [(s, cues[s : s + BATCH]) for s in range(0, len(cues), BATCH)]
+    size = GROQ_BATCH if on_groq else BATCH
+    workers = workers or (len(GROQ_KEYS) if key_pool else
+                          GROQ_WORKERS if on_groq else WORKERS)
+    batches = [(s, cues[s : s + size]) for s in range(0, len(cues), size)]
     done = 0
+    note = (lambda msg: job.update(note=msg)) if job is not None else None
 
     def run(item):
         start, chunk = item
-        got = translate_batch(
-            [(start + n, c["ko"]) for n, c in enumerate(chunk)], call, log
-        )
+        lines = [(start + n, c["ko"]) for n, c in enumerate(chunk)]
+        if key_pool is None:
+            return start, chunk, translate_batch(lines, call, log, sleep, note)
+        key = key_pool.get()  # this worker owns the key until the batch is done
+        try:
+            got = translate_batch(lines, lambda p: _groq_chat(p, key), log, sleep, note)
+        finally:
+            key_pool.put(key)
         return start, chunk, got
 
     def apply(start, chunk, got):

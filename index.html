@@ -220,7 +220,8 @@ async function poll() {
     return;
   }
   $('#fill').style.width = j.percent + '%';
-  setMsg(`${STAGES[j.stage]}… ${j.percent}%` + (cues.length ? ` · ${cues.length} cues` : ''));
+  setMsg(`${STAGES[j.stage]}… ${j.percent}%` + (cues.length ? ` · ${cues.length} cues` : '')
+         + (j.note ? ` · ${j.note}` : ''));  // e.g. waiting out Groq's rate limit
   setTimeout(poll, 1000);
 }
 
@@ -307,7 +308,8 @@ async function pollFile(id) {
     return setF(`Done: ${n} subtitles from ${j.source}${miss}`);
   }
   $('#ffill').style.width = (j.percent || 0) + '%';
-  setF((j.message || FSTAGES[j.stage] || 'Working') + '…' + (n ? ` · ${n} subtitles so far` : ''));
+  setF((j.message || FSTAGES[j.stage] || 'Working') + '…' + (n ? ` · ${n} subtitles so far` : '')
+       + (j.note ? ` · ${j.note}` : ''));
   setTimeout(() => pollFile(id), 2000);
 }
 

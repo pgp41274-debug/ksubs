@@ -491,4 +491,155 @@ assert [(c["start"], c["end"]) for c in from_a] == [(599.0, 601.5)], from_a
 assert from_b == [], "the overlap belongs to the piece the line starts in"
 print("ok  long files split into Groq-sized pieces, boundary lines kept once")
 
+# ---- translation under Groq's per-minute output limit ---------------------
+# Dec 30 on Render: 4 parallel 40-line batches hit "OTPM: Limit 1000", three
+# quick retries all failed, and 330 of 610 lines stayed Korean.
+
+LIMIT = ("Groq failed on 2 key(s) - HTTP 429: {\"error\":{\"message\":\"Rate limit reached for model "
+         "`qwen/qwen3.8-27b` in organization `org_x` service tier `on_demand` on output tokens per "
+         "minute (OTPM): Limit 1000, Used 687, Requested 520. Please try again in 12.3s. Need more "
+         "tokens? Upgrade to Dev Tier today\"}}")
+assert app.rate_limit_wait(LIMIT) == 12.8
+assert app.rate_limit_wait(LIMIT.replace("12.3s", "1m2.5s")) == 63.0
+assert app.rate_limit_wait(LIMIT.replace("12.3s", "450ms")) == 0.95
+assert app.rate_limit_wait(LIMIT.replace("12.3s", "3m0s")) == 70.0, "never wait past one window"
+assert app.rate_limit_wait("HTTP 429: limit hit retry-after=7") == 7.5
+assert app.rate_limit_wait("HTTP 429: limit hit, no hint") == 20.5
+assert app.rate_limit_wait(LIMIT.replace("per minute (OTPM)", "per day (TPD)")) is None, "daily cap: waiting won't help"
+assert app.rate_limit_wait("HTTP 429: Request too large for model x") is None
+assert app.rate_limit_wait("claude failed: Not logged in") is None
+print("ok  rate-limit wait read from Groq's own 'try again in' hint")
+
+# a rate limit is waited out without using up the 3 attempts
+calls, slept = [], []
+def limited_4_times(prompt):
+    calls.append(1)
+    if len(calls) <= 4:
+        raise RuntimeError(LIMIT)
+    return "\n".join(f"{i}|||EN{i}" for i in ids_in(prompt))
+
+got = app.translate_batch([(i, f"한{i}") for i in range(5)], limited_4_times,
+                          log=lambda *a: None, sleep=slept.append)
+assert got == {i: f"EN{i}" for i in range(5)}, got
+assert slept == [12.8] * 4, slept
+print("ok  4 rate limits in a row still end fully translated (waits don't use attempts)")
+
+# ...but not forever: past the wait budget it gives up, keeping Korean
+slept = []
+got = app.translate_batch([(0, "한")], lambda p: (_ for _ in ()).throw(RuntimeError(LIMIT)),
+                          log=lambda *a: None, sleep=slept.append)
+assert got == {} and 0 < sum(slept) <= app.RATE_WAIT_BUDGET, (got, sum(slept))
+print("ok  a limit that never clears stops after the wait budget")
+
+# "Request too large" splits the batch instead of failing it
+sizes = []
+def too_large_over_5(prompt):
+    ids = ids_in(prompt)
+    sizes.append(len(ids))
+    if len(ids) > 5:
+        raise RuntimeError("Groq failed - HTTP 429: Request too large for model x ... OTPM: Limit 1000, Requested 1400")
+    return "\n".join(f"{i}|||EN{i}" for i in ids)
+
+got = app.translate_batch([(i, f"한{i}") for i in range(20)], too_large_over_5, log=lambda *a: None)
+assert got == {i: f"EN{i}" for i in range(20)}, sorted(got)
+assert sizes[0] == 20 and sizes.count(20) == 1, f"the too-large batch must be split, not resent: {sizes}"
+print("ok  'Request too large' splits the batch until it fits")
+
+# on Groq: small batches, strictly one at a time, the page told about waits
+app.TRANSLATOR = "groq"
+cues = make_cues(app.GROQ_BATCH * 3 + 4)
+order, notes, job, sent = [], [], {}, []
+state = {"n": 0}
+def groq_like(prompt):
+    state["n"] += 1
+    ids = ids_in(prompt)
+    order.append(ids[0])
+    sent.append(len(ids))
+    if state["n"] == 2:  # second request hits the limit once
+        raise RuntimeError(LIMIT)
+    return "\n".join(f"{i}|||EN{i}" for i in ids)
+
+missing = app.translate(cues, job, call=groq_like, log=lambda *a: None,
+                        sleep=lambda s: notes.append(job.get("note")))
+assert missing == 0, missing
+assert all(c["en"] == f"EN{i}" for i, c in enumerate(cues))
+assert order == sorted(order), f"batches must run one at a time, in order: {order}"
+assert max(sent) == app.GROQ_BATCH and sent[-1] == 4, f"batch sizes sent: {sent}"
+assert notes == ["waiting 13s for Groq's rate limit"], notes
+assert job.get("note") == "", "note cleared once the wait is over"
+app.TRANSLATOR = "claude"
+print("ok  Groq: 20-line batches in order, a wait shown on the page, every line translated")
+
+# the hint survives groq_request: long body kept, Retry-After header added
+app.GROQ_KEYS = ["K"]
+app._key_idx = 0
+body = ('{"error":{"message":"' + "x" * 300 + ' Please try again in 9.5s."}}').encode()
+def limited_send(url, data, headers, timeout):
+    raise urllib.error.HTTPError("u", 429, "Too Many", {"retry-after": "9"}, io.BytesIO(body))
+try:
+    app.groq_request("u", b"", "application/json", send=limited_send, log=lambda *a: None)
+except RuntimeError as e:
+    assert "try again in 9.5s" in str(e) and "retry-after=9" in str(e), str(e)[-120:]
+print("ok  groq_request keeps Groq's retry hint and Retry-After header")
+
+# ---- several Groq keys translate at the same time, one worker per key -----
+
+import threading as _th
+
+app.TRANSLATOR = "groq"
+app.GROQ_KEYS = ["KEY_A", "KEY_B"]
+busy, peak, per_key, seen_keys, lock = set(), [0], {}, [], _th.Lock()
+real_chat = app._groq_chat
+
+
+def fake_chat(prompt, key=None):
+    with lock:
+        assert key in ("KEY_A", "KEY_B"), f"each request must carry one key, got {key!r}"
+        assert key not in busy, f"{key} used by two workers at once"
+        busy.add(key)
+        seen_keys.append(key)
+        peak[0] = max(peak[0], len(busy))
+    time.sleep(0.05)  # long enough for the other worker to overlap
+    with lock:
+        busy.discard(key)
+    return "\n".join(f"{i}|||EN{i}" for i in ids_in(prompt))
+
+
+import time
+app._groq_chat = fake_chat
+cues = make_cues(app.GROQ_BATCH * 6)
+assert app.translate(cues, log=lambda *a: None) == 0
+assert all(c["en"] == f"EN{i}" for i, c in enumerate(cues)), "lines misplaced across workers"
+assert peak[0] == 2, f"both keys should translate at once, peak was {peak[0]}"
+assert set(seen_keys) == {"KEY_A", "KEY_B"}, seen_keys
+app._groq_chat = real_chat
+app.TRANSLATOR = "claude"
+print("ok  two keys translate in parallel, never sharing a key, every line in place")
+
+# a worker's request goes through its own key only - no spill onto the other
+app._key_idx = 0
+tried = []
+
+
+def a_limited(url, data, headers, timeout):
+    tried.append(headers["Authorization"].split()[-1])
+    raise http_error(429)
+
+
+try:
+    app.groq_request("u", b"", "application/json", send=a_limited, log=lambda *a: None, keys=["KEY_A"])
+except RuntimeError:
+    pass
+assert tried == ["KEY_A"], f"a pinned request must not fail over, tried {tried}"
+
+# failover log names the key it actually moves to (was "trying key 3" of 2)
+app._key_idx = 1
+logs = []
+app.groq_request("u", b"", "application/json",
+                 send=lambda u, d, h, t: (_ for _ in ()).throw(http_error(429))
+                 if h["Authorization"].endswith("KEY_B") else {"ok": 1},
+                 log=logs.append)
+assert logs == ["  key 2 gave 429, trying key 1"], logs
+print("ok  pinned key never spills over; failover log names the right key")
+
 print("\nall passed")
